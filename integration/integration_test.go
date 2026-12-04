@@ -4,9 +4,9 @@ package integration
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"testing"
@@ -35,21 +35,17 @@ var (
 )
 
 func initTests(t *testing.T) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(10)*time.Second)
 	defer cancel()
 	var cfg config.Config
-	if err := envconfig.Process("", &cfg); err != nil {
-		log.Fatalf("cannot load configuration: %v", err)
-	}
+	require.NoError(t, envconfig.Process("", &cfg), "load test configuration")
 	var engine types.CryptoProvider
 
 	engine, stop, err := core.CreateCryptoEngine(ctx, cfg.EngineAdress, insecure.NewCredentials())
 
-	if err != nil {
-		log.Fatalf("error connecting crypto engine", err)
-	}
-
-	defer stop()
+	require.NoError(t, err, "connect test crypto engine")
+	t.Cleanup(stop)
 
 	require.NotEmpty(t, cfg, "environment variable SIGNER_ADDR is not set")
 
@@ -185,13 +181,12 @@ func TestCreateAndVerifySdJwtPresentation(t *testing.T) {
 			assert.NoError(t, err)
 			aud := "test"
 			nonce := "333"
-			vp, err := signer.CreateCredentialSdJwtPresentation("eckey", aud, "", string(vcWithProof), nonce, []string{})
-			println(string(vp))
+			vp, err := signer.CreateCredentialSdJwtPresentation("eckey", aud, "", string(vcWithProof), nonce, test.disclosureFrame)
 
 			assert.NoError(t, err)
 			assert.NotNil(t, vp)
 
-			err = signer.VerifyPresentationProof(vp, &aud, &nonce, []string{}, "dc+sd-jwt")
+			err = signer.VerifyPresentationProof(vp, &aud, &nonce, test.disclosureFrame, "dc+sd-jwt")
 			assert.NoError(t, err)
 		})
 	}
@@ -216,7 +211,7 @@ func TestCreateCredentialProof(t *testing.T) {
 		{
 			name:   "credential with invalid subject id",
 			vc:     []byte(credentialInvalidSubjectID),
-			errMsg: "invalid subject id: must be URI",
+			errMsg: "invalid subject id format, uri is expected",
 		},
 		{
 			name:   "credential with numerical subject id",
@@ -351,7 +346,7 @@ func TestCreatePresentationProof(t *testing.T) {
 		{
 			name:   "presentation with credential with invalid subject id",
 			vp:     []byte(presentationWithInvalidSubjectID),
-			errMsg: "invalid subject id: must be URI",
+			errMsg: "invalid subject id format, uri is expected",
 		},
 		{
 			name:   "presentation with credential with numerical subject id",
@@ -482,14 +477,30 @@ func TestCreateCredential(t *testing.T) {
 			require.NoError(t, err)
 
 			vcWithProof, err := signer.CreateCredentialPlain(reqData)
-			println(string(vcWithProof))
 			if test.errtext != "" {
 				require.Error(t, err, fmt.Sprintf("got no error but expected %q", test.errtext))
 				assert.Contains(t, err.Error(), test.errtext)
 				return
 			}
 
+			require.NoError(t, err)
+			require.NotEmpty(t, vcWithProof)
 			if test.req["format"] != "ldp_vc" {
+				// These cases previously returned without checking issuance at all.
+				var compact string
+				require.NoError(t, json.Unmarshal(vcWithProof, &compact))
+				segments := strings.Split(strings.Split(compact, "~")[0], ".")
+				require.Len(t, segments, 3)
+				payload, err := base64.RawURLEncoding.DecodeString(segments[1])
+				require.NoError(t, err)
+				var claims map[string]interface{}
+				require.NoError(t, json.Unmarshal(payload, &claims))
+				assert.Equal(t, "testbla", claims["vct"])
+				assert.Equal(t, "value1", claims["cred1"])
+				assert.Equal(t, "value2", claims["cred2"])
+				if test.req["status"] == true {
+					assert.NotEmpty(t, claims["status"])
+				}
 				return
 			}
 
